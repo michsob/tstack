@@ -41,10 +41,11 @@ Wait with `scripts/pr-wait` from this skill's directory (use its absolute
 path).
 
 ```bash
-pr-wait <pr> [--repo owner/name] [--until ready|green|any-change]
+pr-wait <pr> [--repo [host/]owner/name] [--until ready|green|any-change]
 ```
 
-It prints one line per real event. It exits 0 when the `--until` condition is
+`<pr>` is a number or a PR URL, on github.com or GitHub Enterprise. It prints
+one line per real event. It exits 0 when the `--until` condition is
 met or the PR merges, 1 when it needs you (a required check failed, conflicts,
 unresolved threads, PR closed), and 2 on bad input.
 
