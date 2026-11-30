@@ -50,8 +50,9 @@ met or the PR merges, 1 when it needs you (a required check failed, conflicts,
 unresolved threads, PR closed), and 2 on bad input.
 
 - `ready` (default): required checks green, Greptile or Macroscope reviewed the
-  head, and no unresolved threads. Use this to babysit. A bot check that fails
-  or skips without a review on the head exits 1 instead of waiting forever.
+  head, no unresolved threads, and the head includes any base commits that
+  touch the PR's files. Use this to babysit. A bot check that fails or skips
+  without a review on the head exits 1 instead of waiting forever.
 - `green`: required checks only. Use it when the repo has no Greptile or
   Macroscope. With no CI checks at all, it finishes once none has appeared on
   the head for a minute.
@@ -108,7 +109,7 @@ narrows code.
 
 ## Base branch and merging
 
-Keep an eye on changes to `main` and rebase when needed. `pr-wait` reports when
+Keep an eye on changes to the base branch and rebase when needed. `pr-wait` reports when
 new base commits touch this PR's files, and when the PR becomes BEHIND or DIRTY.
 `watch_pull_request` reports conflicts only, so check for BEHIND yourself
 before you call the PR ready.

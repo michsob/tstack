@@ -20,8 +20,10 @@ Exit codes
   0  the --until condition is met, or the PR merged
   1  the condition cannot be met without action: a required check failed, the
      branch conflicts with its base, the PR closed, `ready` is blocked by
-     unresolved threads or a BEHIND branch, `ready` waits on a gating bot that
-     finished on the head without reviewing it, or GitHub stayed unreachable
+     unresolved threads, a BEHIND branch, or base commits that touch this PR's
+     files and are not in the head yet, `ready` waits on a gating bot that
+     finished on the head without reviewing it, the required checks cannot be
+     read, or GitHub stayed unreachable
   2  bad arguments, unknown PR, or another pr-wait already watches this PR
 
 Events
@@ -48,7 +50,6 @@ reports only what comes after.
 from __future__ import annotations
 
 import argparse
-import fcntl
 import hashlib
 import html
 import json
@@ -60,7 +61,13 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NoReturn
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
+
+try:
+    import fcntl
+except ImportError:  # Windows has no fcntl; msvcrt locks instead.
+    fcntl = None
+    import msvcrt
 
 GATING_BOTS = ("greptile", "macroscope")
 ADVISORY_BOTS = ("coderabbit",)
@@ -83,8 +90,21 @@ FAILED = ("fail", "cancel")
 # gh pr checks buckets, worst first. Duplicate names (push and pull_request runs
 # of one job) collapse to the worst bucket.
 RANK = {"fail": 4, "cancel": 3, "pending": 2, "pass": 1, "skipping": 0}
+# Windows locks are mandatory, so the lock sits on a byte past the pid and
+# another watcher can still read who holds it.
+WINDOWS_LOCK_OFFSET = 1 << 20
 
-QUERY = """
+THREAD_FIELDS = """
+fragment ThreadFields on PullRequestReviewThread {
+  id isResolved path line
+  comments(first: 100) {
+    pageInfo { hasNextPage endCursor }
+    nodes { id url body author { login __typename } }
+  }
+}
+"""
+
+QUERY = THREAD_FIELDS + """
 query($owner: String!, $name: String!, $number: Int!) {
   viewer { login }
   repository(owner: $owner, name: $name) {
@@ -97,15 +117,47 @@ query($owner: String!, $name: String!, $number: Int!) {
         nodes { id url state body commit { oid } author { login __typename } }
       }
       reviewThreads(last: 100) {
-        nodes {
-          isResolved path line
-          comments(first: 100) { nodes { id url body author { login __typename } } }
-        }
+        pageInfo { hasPreviousPage startCursor }
+        nodes { ...ThreadFields }
       }
     }
   }
 }
 """
+
+# Older review threads, for a PR with more than 100.
+THREADS_QUERY = THREAD_FIELDS + """
+query($owner: String!, $name: String!, $number: Int!, $before: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(last: 100, before: $before) {
+        pageInfo { hasPreviousPage startCursor }
+        nodes { ...ThreadFields }
+      }
+    }
+  }
+}
+"""
+
+# Later replies, for a thread with more than 100 comments.
+COMMENTS_QUERY = """
+query($id: ID!, $after: String!) {
+  node(id: $id) {
+    ... on PullRequestReviewThread {
+      comments(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id url body author { login __typename } }
+      }
+    }
+  }
+}
+"""
+
+# Required checks from rulesets, and from classic branch protection as the
+# branch endpoint reports it. That endpoint needs only read access, unlike
+# branches/<base>/protection, which answers 404 to anyone without admin rights.
+RULES_JQ = '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context'
+BRANCH_JQ = ".protection.required_status_checks | (.contexts[]?, .checks[]?.context)"
 
 Json = dict[str, Any]
 
@@ -231,25 +283,40 @@ def state_key(repo: str, pr: int) -> str:
     the names it always had."""
     host = os.environ.get("GH_HOST", "github.com").lower()
     prefix = "" if host == "github.com" else f"{host}__"
-    return f"{prefix}{repo.replace('/', '__')}__{pr}"
+    # GitHub ignores case in owner/name, so Owner/Repo and owner/repo share a lock.
+    return f"{prefix}{repo.lower().replace('/', '__')}__{pr}"
+
+
+def try_lock(handle: Any) -> bool:
+    """Take the lock without waiting. False when another process holds it."""
+    if fcntl is not None:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+    handle.seek(WINDOWS_LOCK_OFFSET)
+    try:
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        return False
+    return True
 
 
 def lock(repo: str, pr: int) -> Any:
     """Hold a per-PR lock for the life of the process. The OS drops it on exit."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    handle = open(STATE_DIR / f"{state_key(repo, pr)}.lock", "a+")
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    handle = open(STATE_DIR / f"{state_key(repo, pr)}.lock", "a+b")
+    if not try_lock(handle):
         handle.seek(0)
-        pid = handle.read().strip() or "unknown"
+        pid = handle.read(32).decode(errors="replace").strip() or "unknown"
         fail(
             f"pid {pid} already watches {repo}#{pr}, so this watcher exits to avoid "
-            f"duplicate events. If no events reach you from it, run `kill {pid}` and start again."
+            f"duplicate events. If no events reach you from it, stop pid {pid} (`kill {pid}`) and start again."
         )
     handle.seek(0)
     handle.truncate()
-    handle.write(str(os.getpid()))
+    handle.write(str(os.getpid()).encode())
     handle.flush()
     return handle
 
@@ -257,21 +324,16 @@ def lock(repo: str, pr: int) -> Any:
 def required_checks(repo: str, base: str) -> set[str]:
     """Required check names for the base branch, from rulesets and classic branch
     protection. Knowing them up front means a required check that has not started
-    yet counts as pending, instead of green by omission."""
-    sources = (
-        (
-            f"repos/{repo}/rules/branches/{base}",
-            '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context',
-        ),
-        (f"repos/{repo}/branches/{base}/protection/required_status_checks", ".contexts[]?, .checks[]?.context"),
-    )
-    names: set[str] = set()
-    for path, jq in sources:
-        try:
-            names.update(gh_lines(["api", path, "--jq", jq]))
-        except GhError as error:
-            if "HTTP 404" not in str(error):  # 404 means no protection, which is normal
-                log(f"could not read required checks from {path}: {error}")
+    yet counts as pending, instead of green by omission. A failed read raises:
+    a set that misses a required check would report green too early."""
+    branch = quote(base, safe="")
+    names = set(gh_lines(["api", f"repos/{repo}/branches/{branch}", "--jq", BRANCH_JQ]))
+    try:
+        names.update(gh_lines(["api", f"repos/{repo}/rules/branches/{branch}", "--jq", RULES_JQ]))
+    except GhError as error:
+        # GitHub Enterprise Server versions without rulesets have no such endpoint.
+        if "HTTP 404" not in str(error):
+            raise
     return names
 
 
@@ -287,8 +349,10 @@ class Watcher:
         self.reported: set[str] = set(self.state["reported"])
         self.printed: set[str] = set()
         self.events = 0
+        # Required checks belong to a base branch, and a PR can be retargeted.
         self.required: set[str] | None = None
-        self.prev_snapshot: list[tuple[str, str]] | None = None
+        self.required_base: str | None = None
+        self.prev_snapshot: tuple[str, list[tuple[str, str]]] | None = None
         self.no_checks_since: tuple[str, float] | None = None
         self.pr_files: dict[str, set[str]] = {}
 
@@ -326,15 +390,38 @@ class Watcher:
         self.save()
         sys.exit(code)
 
+    def graphql(self, query: str, **variables: str | int) -> Json:
+        args = ["api", "graphql", "-f", f"query={query}"]
+        for key, value in variables.items():
+            args += ["-F" if isinstance(value, int) else "-f", f"{key}={value}"]
+        return json.loads(gh(args).stdout)["data"]
+
     def fetch_pr(self) -> Json:
-        proc = gh([
-            "api", "graphql", "-f", f"query={QUERY}",
-            "-f", f"owner={self.owner}", "-f", f"name={self.name}", "-F", f"number={self.pr}",
-        ])
-        data = json.loads(proc.stdout)["data"]
+        target = {"owner": self.owner, "name": self.name, "number": self.pr}
+        data = self.graphql(QUERY, **target)
         pr = data["repository"]["pullRequest"]
         pr["viewer"] = data["viewer"]["login"]
+        # ready needs every unresolved thread, not just those in the newest 100.
+        threads = pr["reviewThreads"]
+        while threads["pageInfo"]["hasPreviousPage"]:
+            older = self.graphql(THREADS_QUERY, **target, before=threads["pageInfo"]["startCursor"])
+            page = older["repository"]["pullRequest"]["reviewThreads"]
+            threads["nodes"] = page["nodes"] + threads["nodes"]
+            threads["pageInfo"] = page["pageInfo"]
+        for thread in threads["nodes"]:
+            comments = thread["comments"]
+            while comments["pageInfo"]["hasNextPage"]:
+                page = self.graphql(COMMENTS_QUERY, id=thread["id"], after=comments["pageInfo"]["endCursor"])["node"]["comments"]
+                comments["nodes"] += page["nodes"]
+                comments["pageInfo"] = page["pageInfo"]
         return pr
+
+    def head_moved(self, head: str) -> bool:
+        """Checks come from a second request, so a push in between pairs the new
+        head's checks with the old head's reviews. Success is reported only
+        while the head is still the one this poll read."""
+        live = gh(["pr", "view", str(self.pr), "-R", self.repo, "--json", "headRefOid", "--jq", ".headRefOid"])
+        return live.stdout.strip() != head
 
     def fetch_checks(self) -> dict[str, Json]:
         # gh pr checks exits 8 while checks are pending and 1 when one failed.
@@ -351,16 +438,31 @@ class Watcher:
                 checks[row["name"]] = row
         return checks
 
-    def base_overlap(self, head: str, old: str, new: str) -> list[str]:
-        """Files this PR touches that the new base commits also touch."""
+    def base_overlap(self, head: str, old: str, new: str) -> list[str] | None:
+        """Files this PR touches that the new base commits also touch, or None
+        when GitHub cannot compare them. A transient failure raises, so the
+        saved base stays put and the next poll compares again."""
         try:
             if head not in self.pr_files:
                 self.pr_files[head] = set(gh_lines(["pr", "diff", str(self.pr), "-R", self.repo, "--name-only"]))
             moved = gh_lines(["api", f"repos/{self.repo}/compare/{old}...{new}", "--jq", ".files[].filename"])
         except GhError as error:
+            if error.transient:
+                raise
             log(f"could not compare base commits: {error}")
-            return []
+            return None
         return sorted(self.pr_files[head].intersection(moved))
+
+    def missing_overlap(self, head: str) -> str | None:
+        """The base commit that touched this PR's files, while the head lacks it."""
+        oid = self.state.get("overlap")
+        if not oid:
+            return None
+        behind = gh(["api", f"repos/{self.repo}/compare/{oid}...{head}", "--jq", ".behind_by"]).stdout.strip()
+        if behind == "0":
+            self.state["overlap"] = None
+            return None
+        return oid
 
     def behind(self, base: str, base_oid: str | None, head: str) -> str:
         """How far the head is behind its base, for the green and ready lines."""
@@ -380,10 +482,11 @@ class Watcher:
             self.finish(1, [f"closed without merging: {pr['url']}"])
 
         base = pr["baseRefName"]
-        if self.required is None:
+        if self.required is None or self.required_base != base:
             self.required = required_checks(self.repo, base)
+            self.required_base = base
             gate = ", ".join(sorted(self.required)) or "none set, so every CI check gates"
-            log(f"watching {self.repo}#{self.pr} until {self.until}; required checks: {gate}")
+            log(f"watching {self.repo}#{self.pr} into {base} until {self.until}; required checks: {gate}")
         checks = self.fetch_checks()
         head = pr["headRefOid"]
         short = head[:7]
@@ -419,23 +522,28 @@ class Watcher:
         else:
             gate_done = time.time() - self.no_checks_since[1] >= NO_CHECKS_GRACE_SECONDS
         all_done = gate_done and all(c["bucket"] != "pending" for c in watched.values())
-        # Checks appear a few seconds after a push. Two identical polls in a row
-        # guard against calling a half-registered set of checks finished.
-        snapshot = sorted((name, c["bucket"]) for name, c in watched.items())
+        # Checks appear a few seconds after a push. Two identical polls of the
+        # same head guard against calling a half-registered set finished.
+        snapshot = (head, sorted((name, c["bucket"]) for name, c in watched.items()))
         stable = snapshot == self.prev_snapshot
         self.prev_snapshot = snapshot
         green = gate_done and stable and not fail_lines
 
-        # People and bots talking. Edits are never events.
+        # People and bots talking. Edits are never events. Greptile, Macroscope
+        # and CodeRabbit are reported below, once they finish on the head.
+        def skipped(node: Json) -> bool:
+            login, is_bot = who(node)
+            return login in mine or bool(bot_name(login)) or (is_bot and any(b in login for b in STATUS_BOTS))
+
         for comment in comments:
-            login, is_bot = who(comment)
-            if login in mine or bot_name(login) or (is_bot and any(b in login for b in STATUS_BOTS)):
+            if skipped(comment):
                 continue
+            login = who(comment)[0]
             self.emit(f"c:{comment['id']}", f"comment from {login}: {snippet(comment['body'])} {comment['url']}")
         for review in reviews:
-            login, is_bot = who(review)
-            if login in mine or is_bot:
+            if skipped(review):
                 continue
+            login = who(review)[0]
             if review["state"] in ("APPROVED", "CHANGES_REQUESTED") or review["body"].strip():
                 state = review["state"].lower().replace("_", " ")
                 self.emit(f"c:{review['id']}", f"review from {login} ({state}): {snippet(review['body'])} {review['url']}")
@@ -499,9 +607,22 @@ class Watcher:
         # Base branch and merge state.
         base_oid = ((pr.get("baseRef") or {}).get("target") or {}).get("oid")
         old_base = self.state["base_oid"]
+        # A retargeted PR starts over on its new base. Comparing two branches
+        # is not the base moving.
+        if self.state.get("base_name", base) != base:
+            old_base = None
+            self.state["overlap"] = None
         if base_oid and old_base and base_oid != old_base and not self.baseline:
             touched = self.base_overlap(head, old_base, base_oid)
-            if touched:
+            # ready then waits for a head that includes this base commit.
+            if touched is None:
+                self.state["overlap"] = base_oid
+                self.emit(
+                    f"base:{base_oid}",
+                    f"{base} moved to {base_oid[:7]}; GitHub could not compare it with {old_base[:7]}, so check which files it touches",
+                )
+            elif touched:
+                self.state["overlap"] = base_oid
                 more = f" and {len(touched) - 5} more" if len(touched) > 5 else ""
                 self.emit(
                     f"base:{base_oid}",
@@ -509,6 +630,7 @@ class Watcher:
                 )
         if base_oid:
             self.state["base_oid"] = base_oid
+            self.state["base_name"] = base
         merge_state = pr["mergeStateStatus"]
         dirty_line = f"merge state is DIRTY: the branch conflicts with {base}, rebase it"
         behind_line = f"merge state is BEHIND: update the branch from {base} before merging"
@@ -545,6 +667,8 @@ class Watcher:
             if fail_lines:
                 self.finish(1, fail_lines)
             if green and self.until == "green":
+                if self.head_moved(head):
+                    return
                 self.reported.add(checks_key)
                 self.finish(0, [f"green on {short}: {summary}{self.behind(base, base_oid, head)}"])
             # ready waits for Greptile or Macroscope, never for CodeRabbit.
@@ -553,6 +677,14 @@ class Watcher:
                     self.finish(1, [f"blocked by {len(unresolved)} unresolved threads on {short}: {' '.join(unresolved)}"])
                 if merge_state == "BEHIND":
                     self.finish(1, [behind_line])
+                overlap = self.missing_overlap(head)
+                if overlap:
+                    self.finish(1, [
+                        f"{base} commit {overlap[:7]} touches files in this PR and {short} does not include it: "
+                        f"rebase onto {base}, push, and wait for green again"
+                    ])
+                if self.head_moved(head):
+                    return
                 self.reported.add(checks_key)
                 self.finish(0, [f"ready on {short}: {summary}{self.behind(base, base_oid, head)}"])
             # A bot that finished on this head without reviewing it will not
