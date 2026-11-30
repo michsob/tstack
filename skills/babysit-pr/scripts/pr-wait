@@ -86,6 +86,8 @@ NO_CHECKS_GRACE_SECONDS = 60
 # GitHub's compare API lists at most this many files. A list that long may be
 # missing some, so it cannot prove that nothing overlaps.
 COMPARE_FILE_LIMIT = 300
+# Its list of a PR's files stops at this many.
+PR_FILE_LIMIT = 3000
 TRANSIENT = re.compile(
     r"HTTP (5\d\d|429)|rate limit|timed? ?out|connection (reset|refused)|EOF|"
     r"temporar|could not resolve host|TLS handshake|Something went wrong",
@@ -121,7 +123,7 @@ query($owner: String!, $name: String!, $number: Int!) {
   viewer { login }
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      url state headRefOid baseRefName mergeStateStatus
+      url state headRefOid baseRefName mergeStateStatus changedFiles
       author { login }
       baseRef { target { oid } }
       comments(last: 100) { pageInfo { hasPreviousPage startCursor } nodes { ...commentsFields } }
@@ -373,6 +375,7 @@ class Watcher:
         self.no_checks_since: tuple[str, float] | None = None
         # Files this PR touches, by base and head.
         self.pr_files: dict[str, set[str]] = {}
+        self.changed_files = 0
 
     def load(self) -> Json | None:
         try:
@@ -464,9 +467,12 @@ class Watcher:
                 checks[row["name"]] = row
         return checks
 
-    def files_at(self, base: str, head: str) -> set[str]:
-        """Files this PR touches. They depend on the base as well as the head.
-        The files API pages, where a large diff fails."""
+    def files_at(self, base: str, head: str) -> set[str] | None:
+        """Files this PR touches, or None when there are too many for GitHub to
+        list. They depend on the base as well as the head. The files API pages,
+        where a large diff fails."""
+        if self.changed_files >= PR_FILE_LIMIT:
+            return None
         key = f"{base}:{head}"
         if key not in self.pr_files:
             jq = ".[] | .filename, (.previous_filename // empty)"
@@ -487,21 +493,30 @@ class Watcher:
         when they cannot all be listed. A transient failure raises, so the
         saved base stays put and the next poll compares again."""
         try:
-            files = self.files_at(base, head)
             moved = self.compared_files(old, new)
+            files = self.files_at(base, head) if moved else set()
         except GhError as error:
             if error.transient:
                 raise
             log(f"could not compare base commits: {error}")
             return None
-        return None if moved is None else sorted(files & moved)
+        return self.overlap(files, moved)
 
     def unmerged_overlap(self, base: str, head: str, base_oid: str) -> list[str] | None:
         """Files this PR touches that base commits missing from the head also
-        touch, whether or not a watcher saw those commits land. None when
-        those commits change too many files to list."""
+        touch, whether or not a watcher saw those commits land."""
         moved = self.compared_files(head, base_oid)
-        return None if moved is None else sorted(self.files_at(base, head) & moved)
+        return self.overlap(self.files_at(base, head) if moved else set(), moved)
+
+    @staticmethod
+    def overlap(files: set[str] | None, moved: set[str] | None) -> list[str] | None:
+        """Shared files, or None when either list may be incomplete. Base
+        commits that change nothing overlap nothing."""
+        if moved is not None and not moved:
+            return []
+        if files is None or moved is None:
+            return None
+        return sorted(files & moved)
 
     def behind(self, base: str, base_oid: str | None, head: str) -> str:
         """How far the head is behind its base, for the green and ready lines."""
@@ -529,6 +544,7 @@ class Watcher:
         checks = self.fetch_checks()
         head = pr["headRefOid"]
         short = head[:7]
+        self.changed_files = pr.get("changedFiles") or 0
         mine = {who(pr)[0], pr["viewer"]}
         comments = pr["comments"]["nodes"]
         reviews = pr["reviews"]["nodes"]
@@ -732,8 +748,8 @@ class Watcher:
                 touched = self.unmerged_overlap(base, head, base_oid) if base_oid else []
                 if touched is None:
                     self.finish(1, [
-                        f"{short} lacks {base} commits that change {COMPARE_FILE_LIMIT} files or more, too many to "
-                        f"check for overlap: rebase onto {base}, push, and wait for green again"
+                        f"{short} lacks {base} commits, and GitHub cannot list every file they or this PR change, "
+                        f"so overlap cannot be ruled out: rebase onto {base}, push, and wait for green again"
                     ])
                 if touched:
                     more = f" and {len(touched) - 5} more" if len(touched) > 5 else ""
