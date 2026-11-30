@@ -20,7 +20,8 @@ Exit codes
   0  the --until condition is met, or the PR merged
   1  the condition cannot be met without action: a required check failed, the
      branch conflicts with its base, the PR closed, `ready` is blocked by
-     unresolved threads or a BEHIND branch, or GitHub stayed unreachable
+     unresolved threads or a BEHIND branch, `ready` waits on a gating bot that
+     finished on the head without reviewing it, or GitHub stayed unreachable
   2  bad arguments, unknown PR, or another pr-wait already watches this PR
 
 Events
@@ -447,6 +448,7 @@ class Watcher:
         # summary names the head.
         bot_status: dict[str, str] = {}
         reviewed: list[str] = []
+        unreviewed: list[str] = []
         for bot in GATING_BOTS + ADVISORY_BOTS:
             own_checks = {name: c for name, c in checks.items() if bot_name(name) == bot}
             summaries = [c for c in comments if bot_name(who(c)[0]) == bot]
@@ -454,8 +456,11 @@ class Watcher:
             on_head = any((r.get("commit") or {}).get("oid") == head for r in own_reviews)
             if own_checks:
                 done = all(c["bucket"] != "pending" for c in own_checks.values())
+                # A check that failed, was cancelled or skipped is not a review.
+                reviewed_head = on_head or (done and all(c["bucket"] == "pass" for c in own_checks.values()))
             else:
                 done = on_head or any(short in s["body"] for s in summaries)
+                reviewed_head = done
             seen = bool(own_checks or summaries or own_reviews)
             if bot in ADVISORY_BOTS and own_checks:
                 desc = next(iter(own_checks.values()))
@@ -466,7 +471,7 @@ class Watcher:
             was_done = key in self.reported
             if done:
                 if bot in GATING_BOTS:
-                    reviewed.append(bot)
+                    (reviewed if reviewed_head else unreviewed).append(bot)
                 failed = [name for name, c in own_checks.items() if c["bucket"] in FAILED]
                 detail = "; ".join(filter(None, [
                     next((v for v in map(verdict, (s["body"] for s in summaries)) if v), ""),
@@ -541,6 +546,10 @@ class Watcher:
                     self.finish(1, [behind_line])
                 self.reported.add(checks_key)
                 self.finish(0, [f"ready on {short}: {summary}{self.behind(base, base_oid, head)}"])
+            # A bot that finished on this head without reviewing it will not
+            # review it later, so waiting for it would never end.
+            if green and unreviewed and self.until == "ready":
+                self.finish(1, [f"{', '.join(unreviewed)} finished on {short} without reviewing it: re-run the bot, or wait with --until green"])
         if all_done and (stable or self.baseline):
             self.emit(checks_key, f"checks finished on {short}: {summary}")
         if self.until == "any-change" and self.events:
