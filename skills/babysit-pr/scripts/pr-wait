@@ -13,8 +13,8 @@ Progress and errors that do not end the run go to stderr.
               the base branch requires none; with no CI checks at all, once
               none has appeared on the head for a minute)
   ready      green, Greptile or Macroscope reviewed the current head, no
-              review thread is unresolved, and nobody's latest review
-              requests changes (default)
+              review thread is unresolved, and no reviewer (CodeRabbit aside)
+              still requests changes (default)
   any-change  stop after the first poll that prints an event
 
 Exit codes
@@ -602,12 +602,16 @@ class Watcher:
             if review["state"] in ("APPROVED", "CHANGES_REQUESTED") or review["body"].strip():
                 state = review["state"].lower().replace("_", " ")
                 self.emit(f"c:{review['id']}", f"review from {login} ({state}): {snippet(review['body'])} {review['url']}")
-        # Each person's latest decisive review. A later approval, or a
-        # dismissal, ends a change request.
+        # Each reviewer's standing verdict. For a person, the latest approval,
+        # change request or dismissal, as GitHub counts it. A bot reviews
+        # again after each push, so its latest review stands. CodeRabbit is
+        # advisory and never blocks.
         decisions: dict[str, Json] = {}
         for review in reviews:
             login, is_bot = who(review)
-            if not is_bot and review["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            if review_bot(review) in ADVISORY_BOTS:
+                continue
+            if is_bot or review["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
                 decisions[login] = review
         requested = [r for r in decisions.values() if r["state"] == "CHANGES_REQUESTED"]
         unresolved: list[str] = []
