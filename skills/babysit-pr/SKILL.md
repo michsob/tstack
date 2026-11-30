@@ -41,17 +41,20 @@ Wait with `scripts/pr-wait` from this skill's directory (use its absolute
 path).
 
 ```bash
-pr-wait <pr> [--repo owner/name] [--until ready|green|any-change]
+pr-wait <pr> [--repo [host/]owner/name] [--until ready|green|any-change]
 ```
 
-It prints one line per real event. It exits 0 when the `--until` condition is
+`<pr>` is a number or a PR URL, on github.com or GitHub Enterprise. It prints
+one line per real event. It exits 0 when the `--until` condition is
 met or the PR merges, 1 when it needs you (a required check failed, conflicts,
 unresolved threads, PR closed), and 2 on bad input.
 
 - `ready` (default): required checks green, Greptile or Macroscope reviewed the
-  head, and no unresolved threads. Use this to babysit.
+  head, and no unresolved threads. Use this to babysit. A bot check that fails
+  or skips without a review on the head exits 1 instead of waiting forever.
 - `green`: required checks only. Use it when the repo has no Greptile or
-  Macroscope.
+  Macroscope. With no CI checks at all, it finishes once none has appeared on
+  the head for a minute.
 - `any-change`: exit on the first event.
 
 In Claude Code, run it with the Monitor tool (`timeout_ms: 3600000`), so each

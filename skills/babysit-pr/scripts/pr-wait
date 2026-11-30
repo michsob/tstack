@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """pr-wait: watch one GitHub pull request and print one line per real event.
 
-  pr-wait <pr> [--repo owner/name] [--until green|ready|any-change] [--interval 20]
+  pr-wait <pr> [--repo [host/]owner/name] [--until green|ready|any-change] [--interval 20]
 
-<pr> is a PR number or PR URL. Without --repo, the repo comes from the URL or
-from the current checkout. Stdout carries only events, one line each, so a
+<pr> is a PR number or PR URL, on github.com or a GitHub Enterprise host. Without
+--repo, the repo comes from the URL or from the current checkout. Stdout carries only events, one line each, so a
 monitor (Claude Code's Monitor tool) wakes the agent once per real event.
 Progress and errors that do not end the run go to stderr.
 
 --until
   green       required checks passed on the current head (every CI check when
-              the base branch requires none)
+              the base branch requires none; with no CI checks at all, once
+              none has appeared on the head for a minute)
   ready      green, Greptile or Macroscope reviewed the current head, and no
               review thread is unresolved (default)
   any-change  stop after the first poll that prints an event
@@ -19,7 +20,8 @@ Exit codes
   0  the --until condition is met, or the PR merged
   1  the condition cannot be met without action: a required check failed, the
      branch conflicts with its base, the PR closed, `ready` is blocked by
-     unresolved threads or a BEHIND branch, or GitHub stayed unreachable
+     unresolved threads or a BEHIND branch, `ready` waits on a gating bot that
+     finished on the head without reviewing it, or GitHub stayed unreachable
   2  bad arguments, unknown PR, or another pr-wait already watches this PR
 
 Events
@@ -58,6 +60,7 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NoReturn
+from urllib.parse import urlparse
 
 GATING_BOTS = ("greptile", "macroscope")
 ADVISORY_BOTS = ("coderabbit",)
@@ -68,6 +71,9 @@ STATE_DIR = Path.home() / ".local" / "state" / "pr-wait"
 # instead of replaying hours of comments as new events.
 STALE_STATE_SECONDS = 6 * 3600
 MAX_FAILED_POLLS = 10
+# With no CI checks at all, a head is green once none has appeared on it for
+# this long. Checks register a few seconds after a push.
+NO_CHECKS_GRACE_SECONDS = 60
 TRANSIENT = re.compile(
     r"HTTP (5\d\d|429)|rate limit|timed? ?out|connection (reset|refused)|EOF|"
     r"temporar|could not resolve host|TLS handshake|Something went wrong",
@@ -178,22 +184,37 @@ def digest(body: str) -> str:
 def parse_target(raw: str | None, repo: str | None) -> tuple[str, int]:
     if raw is None or not raw.strip():
         fail("missing PR number. Did a variable expand to nothing? Usage: pr-wait <pr> [--repo owner/name]")
-    url = re.fullmatch(r"https?://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)(?:[/?#]\S*)?", raw.strip())
+    url = re.fullmatch(r"https?://([^/\s]+)/([^/\s]+/[^/\s]+)/pull/(\d+)(?:[/?#]\S*)?", raw.strip())
     number = re.fullmatch(r"#?(\d+)", raw.strip())
     if url:
-        repo = repo or url.group(1)
-        pr = int(url.group(2))
+        # gh api always talks to github.com unless told otherwise, even inside a
+        # GitHub Enterprise checkout, so every gh call gets the PR's host.
+        os.environ["GH_HOST"] = url.group(1)
+        repo = repo or url.group(2)
+        pr = int(url.group(3))
     elif number:
         pr = int(number.group(1))
     else:
         fail(f"'{raw}' is not a PR number or PR URL")
     if pr <= 0:
         fail(f"'{raw}' is not a valid PR number")
-    if not repo:
+    hosted = re.fullmatch(r"([^/\s]+)/([\w.-]+/[\w.-]+)", repo or "")
+    if hosted:
+        os.environ["GH_HOST"] = hosted.group(1)
+        repo = hosted.group(2)
+    if not repo or "GH_HOST" not in os.environ:
+        # The checkout knows its host; gh api does not look.
         try:
-            repo = gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]).stdout.strip()
+            here = json.loads(gh(["repo", "view", "--json", "nameWithOwner,url"]).stdout)
         except GhError as error:
-            fail(f"no --repo given and the current directory has no GitHub repo ({error})")
+            if not repo:
+                fail(f"no --repo given and the current directory has no GitHub repo ({error})")
+            here = None
+        if here and (not repo or here["nameWithOwner"].lower() == repo.lower()):
+            repo = repo or here["nameWithOwner"]
+            host = urlparse(here["url"]).hostname
+            if host and "GH_HOST" not in os.environ:
+                os.environ["GH_HOST"] = host
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
         fail(f"'{repo}' is not owner/name")
     try:
@@ -259,6 +280,7 @@ class Watcher:
         self.events = 0
         self.required: set[str] | None = None
         self.prev_snapshot: list[tuple[str, str]] | None = None
+        self.no_checks_since: tuple[str, float] | None = None
         self.pr_files: dict[str, set[str]] = {}
 
     def load(self) -> Json | None:
@@ -377,7 +399,16 @@ class Watcher:
                 fail_lines.append(f"{label} failed: {name} {link}")
                 self.emit(f"fail:{head}:{name}:{link}", fail_lines[-1])
         watched = {name: c for name, c in checks.items() if bot_name(name) not in ADVISORY_BOTS}
-        gate_done = bool(gate) and all(bucket(n) != "pending" for n in gate)
+        # Nothing to wait on: green once no check has appeared for a while,
+        # instead of never.
+        if gate:
+            self.no_checks_since = None
+        elif not self.no_checks_since or self.no_checks_since[0] != head:
+            self.no_checks_since = (head, time.time())
+        if gate:
+            gate_done = all(bucket(n) != "pending" for n in gate)
+        else:
+            gate_done = time.time() - self.no_checks_since[1] >= NO_CHECKS_GRACE_SECONDS
         all_done = gate_done and all(c["bucket"] != "pending" for c in watched.values())
         # Checks appear a few seconds after a push. Two identical polls in a row
         # guard against calling a half-registered set of checks finished.
@@ -417,6 +448,7 @@ class Watcher:
         # summary names the head.
         bot_status: dict[str, str] = {}
         reviewed: list[str] = []
+        unreviewed: list[str] = []
         for bot in GATING_BOTS + ADVISORY_BOTS:
             own_checks = {name: c for name, c in checks.items() if bot_name(name) == bot}
             summaries = [c for c in comments if bot_name(who(c)[0]) == bot]
@@ -424,8 +456,11 @@ class Watcher:
             on_head = any((r.get("commit") or {}).get("oid") == head for r in own_reviews)
             if own_checks:
                 done = all(c["bucket"] != "pending" for c in own_checks.values())
+                # A check that failed, was cancelled or skipped is not a review.
+                reviewed_head = on_head or (done and all(c["bucket"] == "pass" for c in own_checks.values()))
             else:
                 done = on_head or any(short in s["body"] for s in summaries)
+                reviewed_head = done
             seen = bool(own_checks or summaries or own_reviews)
             if bot in ADVISORY_BOTS and own_checks:
                 desc = next(iter(own_checks.values()))
@@ -436,7 +471,7 @@ class Watcher:
             was_done = key in self.reported
             if done:
                 if bot in GATING_BOTS:
-                    reviewed.append(bot)
+                    (reviewed if reviewed_head else unreviewed).append(bot)
                 failed = [name for name, c in own_checks.items() if c["bucket"] in FAILED]
                 detail = "; ".join(filter(None, [
                     next((v for v in map(verdict, (s["body"] for s in summaries)) if v), ""),
@@ -511,6 +546,10 @@ class Watcher:
                     self.finish(1, [behind_line])
                 self.reported.add(checks_key)
                 self.finish(0, [f"ready on {short}: {summary}{self.behind(base, base_oid, head)}"])
+            # A bot that finished on this head without reviewing it will not
+            # review it later, so waiting for it would never end.
+            if green and unreviewed and self.until == "ready":
+                self.finish(1, [f"{', '.join(unreviewed)} finished on {short} without reviewing it: re-run the bot, or wait with --until green"])
         if all_done and (stable or self.baseline):
             self.emit(checks_key, f"checks finished on {short}: {summary}")
         if self.until == "any-change" and self.events:
@@ -540,7 +579,7 @@ class Watcher:
 def main() -> None:
     parser = argparse.ArgumentParser(prog="pr-wait", description="Watch a GitHub PR and print one line per real event.")
     parser.add_argument("pr", nargs="?", help="PR number or URL")
-    parser.add_argument("--repo", help="owner/name (default: from the URL or the current checkout)")
+    parser.add_argument("--repo", help="[host/]owner/name (default: from the URL or the current checkout)")
     parser.add_argument("--until", choices=("green", "ready", "any-change"), default="ready")
     parser.add_argument("--interval", type=int, default=20, help="seconds between polls (default 20, min 5)")
     args = parser.parse_args()
