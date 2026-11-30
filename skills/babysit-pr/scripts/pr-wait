@@ -602,16 +602,16 @@ class Watcher:
             if review["state"] in ("APPROVED", "CHANGES_REQUESTED") or review["body"].strip():
                 state = review["state"].lower().replace("_", " ")
                 self.emit(f"c:{review['id']}", f"review from {login} ({state}): {snippet(review['body'])} {review['url']}")
-        # Each reviewer's standing verdict. For a person, the latest approval,
-        # change request or dismissal, as GitHub counts it. A bot reviews
-        # again after each push, so its latest review stands. CodeRabbit is
-        # advisory and never blocks.
+        # Each reviewer's latest approval, change request or dismissal, as
+        # GitHub counts them: a later plain comment, from a person or a bot,
+        # leaves a change request standing. CodeRabbit is advisory and never
+        # blocks.
         decisions: dict[str, Json] = {}
         for review in reviews:
-            login, is_bot = who(review)
+            login = who(review)[0]
             if review_bot(review) in ADVISORY_BOTS:
                 continue
-            if is_bot or review["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            if review["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
                 decisions[login] = review
         requested = [r for r in decisions.values() if r["state"] == "CHANGES_REQUESTED"]
         unresolved: list[str] = []
@@ -744,7 +744,10 @@ class Watcher:
                     self.finish(1, [f"blocked by {len(unresolved)} unresolved threads on {short}: {' '.join(unresolved)}"])
                 if requested:
                     names = ", ".join(who(r)[0] for r in requested)
-                    self.finish(1, [f"{names} requested changes on {short}: {' '.join(r['url'] for r in requested)}"])
+                    self.finish(1, [
+                        f"{names} requested changes on {short}: address them, then get a new review or have the "
+                        f"request dismissed: {' '.join(r['url'] for r in requested)}"
+                    ])
                 if merge_state == "BEHIND":
                     self.finish(1, [behind_line])
                 # GitHub reports CLEAN for an outdated branch unless the base
