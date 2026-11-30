@@ -225,10 +225,19 @@ def parse_target(raw: str | None, repo: str | None) -> tuple[str, int]:
     return repo, pr
 
 
+def state_key(repo: str, pr: int) -> str:
+    """Name of a PR's lock and state files. A GitHub Enterprise host is part of
+    it, so owner/name#number on another host is another PR. github.com keeps
+    the names it always had."""
+    host = os.environ.get("GH_HOST", "github.com").lower()
+    prefix = "" if host == "github.com" else f"{host}__"
+    return f"{prefix}{repo.replace('/', '__')}__{pr}"
+
+
 def lock(repo: str, pr: int) -> Any:
     """Hold a per-PR lock for the life of the process. The OS drops it on exit."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    handle = open(STATE_DIR / f"{repo.replace('/', '__')}__{pr}.lock", "a+")
+    handle = open(STATE_DIR / f"{state_key(repo, pr)}.lock", "a+")
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -270,7 +279,7 @@ class Watcher:
     def __init__(self, repo: str, pr: int, until: str, interval: int) -> None:
         self.repo, self.pr, self.until, self.interval = repo, pr, until, interval
         self.owner, self.name = repo.split("/")
-        self.path = STATE_DIR / f"{repo.replace('/', '__')}__{pr}.json"
+        self.path = STATE_DIR / f"{state_key(repo, pr)}.json"
         state = self.load()
         # First run for this PR: record what exists and report nothing.
         self.baseline = state is None
