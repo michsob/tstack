@@ -50,8 +50,8 @@ met or the PR merges, 1 when it needs you (a required check failed, conflicts,
 unresolved threads, PR closed), and 2 on bad input.
 
 - `ready` (default): required checks green, Greptile or Macroscope reviewed the
-  head, no unresolved threads, and the head includes any base commits that
-  touch the PR's files. Use this to babysit. A bot check that fails or skips
+  head, no unresolved threads or change requests, and the head includes any
+  base commits that touch the PR's files. Use this to babysit. A bot check that fails or skips
   without a review on the head exits 1 instead of waiting forever.
 - `green`: required checks only. Use it when the repo has no Greptile or
   Macroscope. With no CI checks at all, it finishes once none has appeared on

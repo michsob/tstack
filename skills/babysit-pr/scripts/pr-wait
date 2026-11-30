@@ -12,15 +12,16 @@ Progress and errors that do not end the run go to stderr.
   green       required checks passed on the current head (every CI check when
               the base branch requires none; with no CI checks at all, once
               none has appeared on the head for a minute)
-  ready      green, Greptile or Macroscope reviewed the current head, and no
-              review thread is unresolved (default)
+  ready      green, Greptile or Macroscope reviewed the current head, no
+              review thread is unresolved, and nobody's latest review
+              requests changes (default)
   any-change  stop after the first poll that prints an event
 
 Exit codes
   0  the --until condition is met, or the PR merged
   1  the condition cannot be met without action: a required check failed, the
      branch conflicts with its base, the PR closed, `ready` is blocked by
-     unresolved threads, a BEHIND branch, or base commits that touch this PR's
+     unresolved threads, a change request, a BEHIND branch, or base commits that touch this PR's
      files (or change too many files to check) and are not in the head yet,
      `ready` waits on a gating bot that
      finished on the head without reviewing it, the required checks cannot be
@@ -585,6 +586,14 @@ class Watcher:
             if review["state"] in ("APPROVED", "CHANGES_REQUESTED") or review["body"].strip():
                 state = review["state"].lower().replace("_", " ")
                 self.emit(f"c:{review['id']}", f"review from {login} ({state}): {snippet(review['body'])} {review['url']}")
+        # Each person's latest decisive review. A later approval, or a
+        # dismissal, ends a change request.
+        decisions: dict[str, Json] = {}
+        for review in reviews:
+            login, is_bot = who(review)
+            if not is_bot and review["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                decisions[login] = review
+        requested = [r for r in decisions.values() if r["state"] == "CHANGES_REQUESTED"]
         unresolved: list[str] = []
         for thread in threads:
             nodes = thread["comments"]["nodes"]
@@ -713,6 +722,9 @@ class Watcher:
             if green and reviewed and merge_state != "UNKNOWN":
                 if unresolved:
                     self.finish(1, [f"blocked by {len(unresolved)} unresolved threads on {short}: {' '.join(unresolved)}"])
+                if requested:
+                    names = ", ".join(who(r)[0] for r in requested)
+                    self.finish(1, [f"{names} requested changes on {short}: {' '.join(r['url'] for r in requested)}"])
                 if merge_state == "BEHIND":
                     self.finish(1, [behind_line])
                 # GitHub reports CLEAN for an outdated branch unless the base
