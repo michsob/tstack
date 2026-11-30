@@ -76,6 +76,10 @@ used up, the REST limit is separate and usually still has room. Use
 `gh api repos/<owner>/<repo>/pulls/<n>` to read a PR, and
 `gh api repos/<owner>/<repo>/commits/<sha>/check-runs` for checks.
 
+On GitHub Enterprise, add `--hostname <host>` to every `gh api` call, including
+the rate-limit check above. `gh pr` commands take the host from the checkout,
+but `gh api` talks to github.com unless told otherwise.
+
 ## Reviews
 
 Only act on checks and comments newer than the latest push. Verify every bot
