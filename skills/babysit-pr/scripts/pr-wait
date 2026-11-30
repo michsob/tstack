@@ -21,7 +21,8 @@ Exit codes
   1  the condition cannot be met without action: a required check failed, the
      branch conflicts with its base, the PR closed, `ready` is blocked by
      unresolved threads, a BEHIND branch, or base commits that touch this PR's
-     files and are not in the head yet, `ready` waits on a gating bot that
+     files (or change too many files to check) and are not in the head yet,
+     `ready` waits on a gating bot that
      finished on the head without reviewing it, the required checks cannot be
      read, or GitHub stayed unreachable
   2  bad arguments, unknown PR, or another pr-wait already watches this PR
@@ -58,7 +59,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 from urllib.parse import quote, urlparse
@@ -81,6 +82,9 @@ MAX_FAILED_POLLS = 10
 # With no CI checks at all, a head is green once none has appeared on it for
 # this long. Checks register a few seconds after a push.
 NO_CHECKS_GRACE_SECONDS = 60
+# GitHub's compare API lists at most this many files. A list that long may be
+# missing some, so it cannot prove that nothing overlaps.
+COMPARE_FILE_LIMIT = 300
 TRANSIENT = re.compile(
     r"HTTP (5\d\d|429)|rate limit|timed? ?out|connection (reset|refused)|EOF|"
     r"temporar|could not resolve host|TLS handshake|Something went wrong",
@@ -384,12 +388,12 @@ class Watcher:
         tmp.replace(self.path)
 
     def say(self, line: str) -> None:
-        if line not in self.printed:
-            self.printed.add(line)
-            print(f"#{self.pr} {line}", flush=True)
+        self.printed.add(line)
+        print(f"#{self.pr} {line}", flush=True)
 
     def emit(self, key: str, line: str) -> None:
-        """Print an event once per PR, across restarts."""
+        """Print an event once per PR, across restarts. Two events with the
+        same text are still two events."""
         if key in self.reported:
             return
         self.reported.add(key)
@@ -398,8 +402,10 @@ class Watcher:
             self.say(line)
 
     def finish(self, code: int, lines: Sequence[str] = ()) -> NoReturn:
+        # A failure line already printed as an event is not repeated.
         for line in lines:
-            self.say(line)
+            if line not in self.printed:
+                self.say(line)
         self.save()
         sys.exit(code)
 
@@ -415,20 +421,16 @@ class Watcher:
         pr = data["repository"]["pullRequest"]
         pr["viewer"] = data["viewer"]["login"]
 
-        def page_back(field: str, enough: Callable[[list[Json]], bool]) -> None:
+        # Read every page. ready needs every unresolved thread and every bot
+        # summary, and a restart must report all that arrived while no watcher
+        # ran. emit() keeps what was already reported quiet.
+        for field in FIELDS:
             connection = pr[field]
-            while connection["pageInfo"]["hasPreviousPage"] and not enough(connection["nodes"]):
+            while connection["pageInfo"]["hasPreviousPage"]:
                 page = self.graphql(page_query(field), **target, before=connection["pageInfo"]["startCursor"])
                 older = page["repository"]["pullRequest"][field]
                 connection["nodes"] = older["nodes"] + connection["nodes"]
                 connection["pageInfo"] = older["pageInfo"]
-
-        # ready needs every unresolved thread, not just those in the newest 100.
-        page_back("reviewThreads", lambda nodes: False)
-        # Comments and reviews that arrived while no watcher ran can fill more
-        # than a page: page back to one already seen. A first run reports none.
-        for field in ("comments", "reviews"):
-            page_back(field, lambda nodes: self.baseline or any(f"c:{n['id']}" in self.reported for n in nodes))
         for thread in pr["reviewThreads"]["nodes"]:
             comments = thread["comments"]
             while comments["pageInfo"]["hasNextPage"]:
@@ -438,12 +440,13 @@ class Watcher:
                 comments["pageInfo"] = later["pageInfo"]
         return pr
 
-    def head_moved(self, head: str) -> bool:
-        """Checks come from a second request, so a push in between pairs the new
-        head's checks with the old head's reviews. Success is reported only
-        while the head is still the one this poll read."""
-        live = gh(["pr", "view", str(self.pr), "-R", self.repo, "--json", "headRefOid", "--jq", ".headRefOid"])
-        return live.stdout.strip() != head
+    def moved(self, head: str, base: str, base_oid: str | None) -> bool:
+        """Checks and file overlaps come from later requests than the PR, so a
+        push, a retarget or a base update in between mixes two states. Success
+        is reported only while the head and base are still the ones this poll
+        read."""
+        live = json.loads(gh(["pr", "view", str(self.pr), "-R", self.repo, "--json", "headRefOid,baseRefName,baseRefOid"]).stdout)
+        return (live["headRefOid"], live["baseRefName"], live.get("baseRefOid") or None) != (head, base, base_oid)
 
     def fetch_checks(self) -> dict[str, Json]:
         # gh pr checks exits 8 while checks are pending and 1 when one failed.
@@ -465,28 +468,39 @@ class Watcher:
         The files API pages, where a large diff fails."""
         key = f"{base}:{head}"
         if key not in self.pr_files:
-            self.pr_files[key] = set(gh_lines(["api", "--paginate", f"repos/{self.repo}/pulls/{self.pr}/files", "--jq", ".[].filename"]))
+            jq = ".[] | .filename, (.previous_filename // empty)"
+            self.pr_files[key] = set(gh_lines(["api", "--paginate", f"repos/{self.repo}/pulls/{self.pr}/files", "--jq", jq]))
         return self.pr_files[key]
+
+    def compared_files(self, old: str, new: str) -> set[str] | None:
+        """Files changed from old to new, both paths of a rename, or None when
+        GitHub's list hit its limit and may be missing some."""
+        jq = "(.files | length), (.files[] | .filename, (.previous_filename // empty))"
+        lines = gh_lines(["api", f"repos/{self.repo}/compare/{old}...{new}", "--jq", jq])
+        if int(lines[0]) >= COMPARE_FILE_LIMIT:
+            return None
+        return set(lines[1:])
 
     def base_overlap(self, base: str, head: str, old: str, new: str) -> list[str] | None:
         """Files this PR touches that the new base commits also touch, or None
-        when GitHub cannot compare them. A transient failure raises, so the
+        when they cannot all be listed. A transient failure raises, so the
         saved base stays put and the next poll compares again."""
         try:
             files = self.files_at(base, head)
-            moved = gh_lines(["api", f"repos/{self.repo}/compare/{old}...{new}", "--jq", ".files[].filename"])
+            moved = self.compared_files(old, new)
         except GhError as error:
             if error.transient:
                 raise
             log(f"could not compare base commits: {error}")
             return None
-        return sorted(files.intersection(moved))
+        return None if moved is None else sorted(files & moved)
 
-    def unmerged_overlap(self, base: str, head: str, base_oid: str) -> list[str]:
+    def unmerged_overlap(self, base: str, head: str, base_oid: str) -> list[str] | None:
         """Files this PR touches that base commits missing from the head also
-        touch, whether or not a watcher saw those commits land."""
-        moved = gh_lines(["api", f"repos/{self.repo}/compare/{head}...{base_oid}", "--jq", ".files[].filename"])
-        return sorted(self.files_at(base, head).intersection(moved))
+        touch, whether or not a watcher saw those commits land. None when
+        those commits change too many files to list."""
+        moved = self.compared_files(head, base_oid)
+        return None if moved is None else sorted(self.files_at(base, head) & moved)
 
     def behind(self, base: str, base_oid: str | None, head: str) -> str:
         """How far the head is behind its base, for the green and ready lines."""
@@ -571,9 +585,6 @@ class Watcher:
             if review["state"] in ("APPROVED", "CHANGES_REQUESTED") or review["body"].strip():
                 state = review["state"].lower().replace("_", " ")
                 self.emit(f"c:{review['id']}", f"review from {login} ({state}): {snippet(review['body'])} {review['url']}")
-        # Every comment and review counts as seen, reported or not, so a
-        # catch-up after a restart knows where to stop paging.
-        self.reported.update(f"c:{node['id']}" for node in comments + reviews)
         unresolved: list[str] = []
         for thread in threads:
             nodes = thread["comments"]["nodes"]
@@ -643,7 +654,7 @@ class Watcher:
             if touched is None:
                 self.emit(
                     f"base:{base_oid}",
-                    f"{base} moved to {base_oid[:7]}; GitHub could not compare it with {old_base[:7]}, so check which files it touches",
+                    f"{base} moved to {base_oid[:7]}; pr-wait could not list the files it changed since {old_base[:7]}, so check them",
                 )
             elif touched:
                 more = f" and {len(touched) - 5} more" if len(touched) > 5 else ""
@@ -681,6 +692,9 @@ class Watcher:
         ]
         summary = "; ".join(p for p in parts if p)
         checks_key = f"checks:{head}"
+        # A re-run on the same head finishes again, and that is news again.
+        if not all_done:
+            self.reported.discard(checks_key)
 
         # Decide whether to stop. A green or ready line carries the same summary
         # as the checks line, so it marks that event as reported.
@@ -690,12 +704,13 @@ class Watcher:
             if fail_lines:
                 self.finish(1, fail_lines)
             if green and self.until == "green":
-                if self.head_moved(head):
+                if self.moved(head, base, base_oid):
                     return
                 self.reported.add(checks_key)
                 self.finish(0, [f"green on {short}: {summary}{self.behind(base, base_oid, head)}"])
-            # ready waits for Greptile or Macroscope, never for CodeRabbit.
-            if green and reviewed:
+            # ready waits for Greptile or Macroscope, never for CodeRabbit, and
+            # for GitHub to know whether the branch merges.
+            if green and reviewed and merge_state != "UNKNOWN":
                 if unresolved:
                     self.finish(1, [f"blocked by {len(unresolved)} unresolved threads on {short}: {' '.join(unresolved)}"])
                 if merge_state == "BEHIND":
@@ -703,13 +718,18 @@ class Watcher:
                 # GitHub reports CLEAN for an outdated branch unless the base
                 # requires branches to be up to date.
                 touched = self.unmerged_overlap(base, head, base_oid) if base_oid else []
+                if touched is None:
+                    self.finish(1, [
+                        f"{short} lacks {base} commits that change {COMPARE_FILE_LIMIT} files or more, too many to "
+                        f"check for overlap: rebase onto {base}, push, and wait for green again"
+                    ])
                 if touched:
                     more = f" and {len(touched) - 5} more" if len(touched) > 5 else ""
                     self.finish(1, [
                         f"{base} has commits that {short} lacks and that touch files in this PR "
                         f"({', '.join(touched[:5])}{more}): rebase onto {base}, push, and wait for green again"
                     ])
-                if self.head_moved(head):
+                if self.moved(head, base, base_oid):
                     return
                 self.reported.add(checks_key)
                 self.finish(0, [f"ready on {short}: {summary}{self.behind(base, base_oid, head)}"])
@@ -729,6 +749,9 @@ class Watcher:
                 self.poll()
                 failures = 0
             except GhError as error:
+                # An event this poll already printed still ends an any-change wait.
+                if self.until == "any-change" and self.events:
+                    self.finish(0)
                 if not error.transient:
                     self.finish(1, [f"pr-wait stopped: {error}"])
                 failures += 1
