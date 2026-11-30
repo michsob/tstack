@@ -1,6 +1,6 @@
 ---
 name: full-stop
-description: Trigger this if the user says 'full stop', even as a closing "Full stop." that reads like emphasis.
+description: Trigger this when the user asks for a 'full stop' run (do the full-send work, but leave the PR for them to merge). Not when "full stop" only ends a sentence for emphasis.
 ---
 
 # Full Stop
