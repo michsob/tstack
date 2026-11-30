@@ -58,7 +58,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 from urllib.parse import quote, urlparse
@@ -94,17 +94,24 @@ RANK = {"fail": 4, "cancel": 3, "pending": 2, "pass": 1, "skipping": 0}
 # another watcher can still read who holds it.
 WINDOWS_LOCK_OFFSET = 1 << 20
 
-THREAD_FIELDS = """
-fragment ThreadFields on PullRequestReviewThread {
-  id isResolved path line
-  comments(first: 100) {
-    pageInfo { hasNextPage endCursor }
-    nodes { id url body author { login __typename } }
-  }
+# The fields read from each PR connection that pr-wait pages through.
+FIELDS = {
+    "comments": ("IssueComment", "id url body author { login __typename }"),
+    "reviews": ("PullRequestReview", "id url state body commit { oid } author { login __typename }"),
+    "reviewThreads": ("PullRequestReviewThread", """id isResolved path line
+    comments(first: 100) {
+      pageInfo { hasNextPage endCursor }
+      nodes { id url body author { login __typename } }
+    }"""),
 }
-"""
 
-QUERY = THREAD_FIELDS + """
+
+def fragment(field: str) -> str:
+    kind, body = FIELDS[field]
+    return f"fragment {field}Fields on {kind} {{\n  {body}\n}}\n"
+
+
+QUERY = "".join(map(fragment, FIELDS)) + """
 query($owner: String!, $name: String!, $number: Int!) {
   viewer { login }
   repository(owner: $owner, name: $name) {
@@ -112,35 +119,33 @@ query($owner: String!, $name: String!, $number: Int!) {
       url state headRefOid baseRefName mergeStateStatus
       author { login }
       baseRef { target { oid } }
-      comments(last: 100) { nodes { id url body author { login __typename } } }
-      reviews(last: 100) {
-        nodes { id url state body commit { oid } author { login __typename } }
-      }
-      reviewThreads(last: 100) {
-        pageInfo { hasPreviousPage startCursor }
-        nodes { ...ThreadFields }
-      }
+      comments(last: 100) { pageInfo { hasPreviousPage startCursor } nodes { ...commentsFields } }
+      reviews(last: 100) { pageInfo { hasPreviousPage startCursor } nodes { ...reviewsFields } }
+      reviewThreads(last: 100) { pageInfo { hasPreviousPage startCursor } nodes { ...reviewThreadsFields } }
     }
   }
 }
 """
 
-# Older review threads, for a PR with more than 100.
-THREADS_QUERY = THREAD_FIELDS + """
-query($owner: String!, $name: String!, $number: Int!, $before: String!) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      reviewThreads(last: 100, before: $before) {
-        pageInfo { hasPreviousPage startCursor }
-        nodes { ...ThreadFields }
-      }
-    }
-  }
-}
+
+def page_query(field: str) -> str:
+    """The 100 entries of a PR connection before a cursor."""
+    return fragment(field) + f"""
+query($owner: String!, $name: String!, $number: Int!, $before: String!) {{
+  repository(owner: $owner, name: $name) {{
+    pullRequest(number: $number) {{
+      {field}(last: 100, before: $before) {{
+        pageInfo {{ hasPreviousPage startCursor }}
+        nodes {{ ...{field}Fields }}
+      }}
+    }}
+  }}
+}}
 """
 
-# Later replies, for a thread with more than 100 comments.
-COMMENTS_QUERY = """
+
+# Later replies, for a review thread with more than 100 comments.
+THREAD_COMMENTS_QUERY = """
 query($id: ID!, $after: String!) {
   node(id: $id) {
     ... on PullRequestReviewThread {
@@ -209,6 +214,13 @@ def bot_name(text: str | None) -> str | None:
 def who(node: Json) -> tuple[str, bool]:
     author = node.get("author") or {}
     return author.get("login") or "ghost", author.get("__typename") == "Bot"
+
+
+def review_bot(node: Json) -> str | None:
+    """Which review bot wrote a comment or review. Only a Bot account counts,
+    so a person whose login contains a bot's name cannot stand in for it."""
+    login, is_bot = who(node)
+    return bot_name(login) if is_bot else None
 
 
 def plain(body: str) -> str:
@@ -354,6 +366,7 @@ class Watcher:
         self.required_base: str | None = None
         self.prev_snapshot: tuple[str, list[tuple[str, str]]] | None = None
         self.no_checks_since: tuple[str, float] | None = None
+        # Files this PR touches, by base and head.
         self.pr_files: dict[str, set[str]] = {}
 
     def load(self) -> Json | None:
@@ -401,19 +414,28 @@ class Watcher:
         data = self.graphql(QUERY, **target)
         pr = data["repository"]["pullRequest"]
         pr["viewer"] = data["viewer"]["login"]
+
+        def page_back(field: str, enough: Callable[[list[Json]], bool]) -> None:
+            connection = pr[field]
+            while connection["pageInfo"]["hasPreviousPage"] and not enough(connection["nodes"]):
+                page = self.graphql(page_query(field), **target, before=connection["pageInfo"]["startCursor"])
+                older = page["repository"]["pullRequest"][field]
+                connection["nodes"] = older["nodes"] + connection["nodes"]
+                connection["pageInfo"] = older["pageInfo"]
+
         # ready needs every unresolved thread, not just those in the newest 100.
-        threads = pr["reviewThreads"]
-        while threads["pageInfo"]["hasPreviousPage"]:
-            older = self.graphql(THREADS_QUERY, **target, before=threads["pageInfo"]["startCursor"])
-            page = older["repository"]["pullRequest"]["reviewThreads"]
-            threads["nodes"] = page["nodes"] + threads["nodes"]
-            threads["pageInfo"] = page["pageInfo"]
-        for thread in threads["nodes"]:
+        page_back("reviewThreads", lambda nodes: False)
+        # Comments and reviews that arrived while no watcher ran can fill more
+        # than a page: page back to one already seen. A first run reports none.
+        for field in ("comments", "reviews"):
+            page_back(field, lambda nodes: self.baseline or any(f"c:{n['id']}" in self.reported for n in nodes))
+        for thread in pr["reviewThreads"]["nodes"]:
             comments = thread["comments"]
             while comments["pageInfo"]["hasNextPage"]:
-                page = self.graphql(COMMENTS_QUERY, id=thread["id"], after=comments["pageInfo"]["endCursor"])["node"]["comments"]
-                comments["nodes"] += page["nodes"]
-                comments["pageInfo"] = page["pageInfo"]
+                page = self.graphql(THREAD_COMMENTS_QUERY, id=thread["id"], after=comments["pageInfo"]["endCursor"])
+                later = page["node"]["comments"]
+                comments["nodes"] += later["nodes"]
+                comments["pageInfo"] = later["pageInfo"]
         return pr
 
     def head_moved(self, head: str) -> bool:
@@ -438,31 +460,33 @@ class Watcher:
                 checks[row["name"]] = row
         return checks
 
-    def base_overlap(self, head: str, old: str, new: str) -> list[str] | None:
+    def files_at(self, base: str, head: str) -> set[str]:
+        """Files this PR touches. They depend on the base as well as the head.
+        The files API pages, where a large diff fails."""
+        key = f"{base}:{head}"
+        if key not in self.pr_files:
+            self.pr_files[key] = set(gh_lines(["api", "--paginate", f"repos/{self.repo}/pulls/{self.pr}/files", "--jq", ".[].filename"]))
+        return self.pr_files[key]
+
+    def base_overlap(self, base: str, head: str, old: str, new: str) -> list[str] | None:
         """Files this PR touches that the new base commits also touch, or None
         when GitHub cannot compare them. A transient failure raises, so the
         saved base stays put and the next poll compares again."""
         try:
-            if head not in self.pr_files:
-                self.pr_files[head] = set(gh_lines(["pr", "diff", str(self.pr), "-R", self.repo, "--name-only"]))
+            files = self.files_at(base, head)
             moved = gh_lines(["api", f"repos/{self.repo}/compare/{old}...{new}", "--jq", ".files[].filename"])
         except GhError as error:
             if error.transient:
                 raise
             log(f"could not compare base commits: {error}")
             return None
-        return sorted(self.pr_files[head].intersection(moved))
+        return sorted(files.intersection(moved))
 
-    def missing_overlap(self, head: str) -> str | None:
-        """The base commit that touched this PR's files, while the head lacks it."""
-        oid = self.state.get("overlap")
-        if not oid:
-            return None
-        behind = gh(["api", f"repos/{self.repo}/compare/{oid}...{head}", "--jq", ".behind_by"]).stdout.strip()
-        if behind == "0":
-            self.state["overlap"] = None
-            return None
-        return oid
+    def unmerged_overlap(self, base: str, head: str, base_oid: str) -> list[str]:
+        """Files this PR touches that base commits missing from the head also
+        touch, whether or not a watcher saw those commits land."""
+        moved = gh_lines(["api", f"repos/{self.repo}/compare/{head}...{base_oid}", "--jq", ".files[].filename"])
+        return sorted(self.files_at(base, head).intersection(moved))
 
     def behind(self, base: str, base_oid: str | None, head: str) -> str:
         """How far the head is behind its base, for the green and ready lines."""
@@ -533,7 +557,7 @@ class Watcher:
         # and CodeRabbit are reported below, once they finish on the head.
         def skipped(node: Json) -> bool:
             login, is_bot = who(node)
-            return login in mine or bool(bot_name(login)) or (is_bot and any(b in login for b in STATUS_BOTS))
+            return login in mine or bool(review_bot(node)) or (is_bot and any(b in login for b in STATUS_BOTS))
 
         for comment in comments:
             if skipped(comment):
@@ -547,6 +571,9 @@ class Watcher:
             if review["state"] in ("APPROVED", "CHANGES_REQUESTED") or review["body"].strip():
                 state = review["state"].lower().replace("_", " ")
                 self.emit(f"c:{review['id']}", f"review from {login} ({state}): {snippet(review['body'])} {review['url']}")
+        # Every comment and review counts as seen, reported or not, so a
+        # catch-up after a restart knows where to stop paging.
+        self.reported.update(f"c:{node['id']}" for node in comments + reviews)
         unresolved: list[str] = []
         for thread in threads:
             nodes = thread["comments"]["nodes"]
@@ -568,8 +595,8 @@ class Watcher:
         unreviewed: list[str] = []
         for bot in GATING_BOTS + ADVISORY_BOTS:
             own_checks = {name: c for name, c in checks.items() if bot_name(name) == bot}
-            summaries = [c for c in comments if bot_name(who(c)[0]) == bot]
-            own_reviews = [r for r in reviews if bot_name(who(r)[0]) == bot]
+            summaries = [c for c in comments if review_bot(c) == bot]
+            own_reviews = [r for r in reviews if review_bot(r) == bot]
             on_head = any((r.get("commit") or {}).get("oid") == head for r in own_reviews)
             if own_checks:
                 done = all(c["bucket"] != "pending" for c in own_checks.values())
@@ -611,18 +638,14 @@ class Watcher:
         # is not the base moving.
         if self.state.get("base_name", base) != base:
             old_base = None
-            self.state["overlap"] = None
         if base_oid and old_base and base_oid != old_base and not self.baseline:
-            touched = self.base_overlap(head, old_base, base_oid)
-            # ready then waits for a head that includes this base commit.
+            touched = self.base_overlap(base, head, old_base, base_oid)
             if touched is None:
-                self.state["overlap"] = base_oid
                 self.emit(
                     f"base:{base_oid}",
                     f"{base} moved to {base_oid[:7]}; GitHub could not compare it with {old_base[:7]}, so check which files it touches",
                 )
             elif touched:
-                self.state["overlap"] = base_oid
                 more = f" and {len(touched) - 5} more" if len(touched) > 5 else ""
                 self.emit(
                     f"base:{base_oid}",
@@ -677,11 +700,14 @@ class Watcher:
                     self.finish(1, [f"blocked by {len(unresolved)} unresolved threads on {short}: {' '.join(unresolved)}"])
                 if merge_state == "BEHIND":
                     self.finish(1, [behind_line])
-                overlap = self.missing_overlap(head)
-                if overlap:
+                # GitHub reports CLEAN for an outdated branch unless the base
+                # requires branches to be up to date.
+                touched = self.unmerged_overlap(base, head, base_oid) if base_oid else []
+                if touched:
+                    more = f" and {len(touched) - 5} more" if len(touched) > 5 else ""
                     self.finish(1, [
-                        f"{base} commit {overlap[:7]} touches files in this PR and {short} does not include it: "
-                        f"rebase onto {base}, push, and wait for green again"
+                        f"{base} has commits that {short} lacks and that touch files in this PR "
+                        f"({', '.join(touched[:5])}{more}): rebase onto {base}, push, and wait for green again"
                     ])
                 if self.head_moved(head):
                     return
